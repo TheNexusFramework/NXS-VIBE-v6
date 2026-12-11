@@ -1,0 +1,610 @@
+// This source code is subject to the terms of the Mozilla Public License 2.0 at https://mozilla.org/MPL/2.0/
+//@version=6
+indicator(
+     title = "NXS VIBE v6 (8-Month VX Climax, Cascade & Right-Side Trigger)",
+     shorttitle = "NXS VIBE v6",
+     overlay = true,
+     max_lines_count = 500,
+     dynamic_requests = true)
+
+// ==========================================
+// 1. VX CURVE & CONTRACT RESOLUTION (8 MATURITIES)
+// ==========================================
+string grpVx      = "1. VX Curve (8 Maturities)"
+string symMode    = input.string("Auto-Roll (Active Curve)", "Contract Roll Mode", options = ["Auto-Roll (Active Curve)", "Auto-Roll (Dynamic Intraday)", "Manual Override"], group = grpVx, tooltip = "Active Curve resolves VX1-VX8 to the chart's current/replay date using only 8 requests. Dynamic Intraday rolls contracts live across expiration Wednesdays on intraday charts (<=60m). Manual uses the 8 tickers below.")
+string dataTfIn   = input.timeframe("", "Data Resolution (Blank = Chart TF)", group = grpVx, tooltip = "Leave blank on 30s charts so the full 30s bar is captured without dropping intrabar sub-bars. Any TF lower than chart TF auto-clamps to chart TF.")
+
+string manVx1     = input.symbol("CBOE:VXZ2026", "Manual VX1", group = grpVx)
+string manVx2     = input.symbol("CBOE:VXF2027", "Manual VX2", group = grpVx)
+string manVx3     = input.symbol("CBOE:VXG2027", "Manual VX3", group = grpVx)
+string manVx4     = input.symbol("CBOE:VXH2027", "Manual VX4", group = grpVx)
+string manVx5     = input.symbol("CBOE:VXJ2027", "Manual VX5", group = grpVx)
+string manVx6     = input.symbol("CBOE:VXK2027", "Manual VX6", group = grpVx)
+string manVx7     = input.symbol("CBOE:VXM2027", "Manual VX7", group = grpVx)
+string manVx8     = input.symbol("CBOE:VXN2027", "Manual VX8", group = grpVx)
+
+// ==========================================
+// 2. SPIKE ENGINE (HYBRID ADAPTIVE + FLOOR)
+// ==========================================
+string grpSpk     = "2. VX Spike Detection Engine"
+string threshMode = input.string("Hybrid (Adaptive + Floor)", "Threshold Mode", options = ["Hybrid (Adaptive + Floor)", "Adaptive Multiple Only", "Static Floors Only"], group = grpSpk, tooltip = "Hybrid demands both an abnormal rolling volume surge AND a minimum contract floor so open-bell noise and tiny 8-lot prints never fake a spike.")
+string vxDirMode  = input.string("Fear Spike (VX Green or New High)", "VX Direction Filter", options = ["Fear Spike (VX Green or New High)", "Strict VX Green Close Only", "Any Volume Spike"], group = grpSpk, tooltip = "Filters out volatility-crush selloffs so VIBE focuses strictly on institutional vol-hedge panics.")
+int    vxAvgLen   = input.int(30, "Rolling Average Length (Traded VX Bars)", minval = 5, maxval = 200, group = grpSpk)
+float  vxRvolMult = input.float(2.5, "Min Adaptive Volume Multiple (x Avg)", minval = 1.1, maxval = 15.0, step = 0.1, group = grpSpk)
+int    minVxAgree = input.int(2, "Min VX Maturities Aligned (1-8)", minval = 1, maxval = 8, group = grpSpk)
+int    heavySweep = input.int(3, "Heavy Curve Sweep Threshold (Gold Climax)", minval = 2, maxval = 8, group = grpSpk)
+bool   reqFrontVx = input.bool(true, "Require Front Curve (VX1 or VX2) Participation", group = grpSpk, tooltip = "Prevents isolated illiquid back-month prints from firing without front-month vol moving too.")
+
+float  flrVx1     = input.float(120, "VX1 Floor (Contracts)", minval = 1, group = grpSpk)
+float  flrVx2     = input.float(70,  "VX2 Floor (Contracts)", minval = 1, group = grpSpk)
+float  flrVx3     = input.float(40,  "VX3 Floor (Contracts)", minval = 1, group = grpSpk)
+float  flrVx4     = input.float(25,  "VX4 Floor (Contracts)", minval = 1, group = grpSpk)
+float  flrVx5     = input.float(25,  "VX5 Floor (Contracts)", minval = 1, group = grpSpk)
+float  flrVx6     = input.float(20,  "VX6 Floor (Contracts)", minval = 1, group = grpSpk)
+float  flrVx7     = input.float(8,   "VX7 Floor (Contracts)", minval = 1, group = grpSpk)
+float  flrVx8     = input.float(6,   "VX8 Floor (Contracts)", minval = 1, group = grpSpk)
+
+// ==========================================
+// 3. SPOT CONFIRMATION (SPY / QQQ / UVXY)
+// ==========================================
+string grpSpot    = "3. Spot Flow Confirmation"
+string spotMode   = input.string("All Enabled Must Confirm", "Spot Agreement Rule", options = ["All Enabled Must Confirm", "Any 2 of 3 Enabled", "Off (Pure VX Curve)"], group = grpSpot)
+float  spotMult   = input.float(2.0, "Spot Adaptive Volume Multiple (x Avg)", minval = 1.1, maxval = 15.0, step = 0.1, group = grpSpot)
+
+bool   useSpy     = input.bool(true, "SPY (Sym | Floor)", inline = "sp1", group = grpSpot)
+string symSpy     = input.symbol("AMEX:SPY", "", inline = "sp1", group = grpSpot)
+float  flrSpy     = input.float(50000, "", inline = "sp1", minval = 1, group = grpSpot)
+
+bool   useQqq     = input.bool(true, "QQQ (Sym | Floor)", inline = "sp2", group = grpSpot)
+string symQqq     = input.symbol("NASDAQ:QQQ", "", inline = "sp2", group = grpSpot)
+float  flrQqq     = input.float(60000, "", inline = "sp2", minval = 1, group = grpSpot)
+
+bool   useUvxy    = input.bool(true, "UVXY (Sym | Floor)", inline = "sp3", group = grpSpot)
+string symUvxy    = input.symbol("CBOE:UVXY", "", inline = "sp3", group = grpSpot)
+float  flrUvxy    = input.float(15000, "", inline = "sp3", minval = 1, group = grpSpot)
+
+// ==========================================
+// 4. FLUSH FILTER, SESSION GUARD & CASCADE LOGIC
+// ==========================================
+string grpFlow    = "4. Flush Filter, Session & Cascade State"
+bool   enDecline  = input.bool(true, "Require Price Flush From Recent High", group = grpFlow)
+float  declinePct = input.float(0.20, "Min Decline From Window High (%)", minval = 0.01, maxval = 10.0, step = 0.05, group = grpFlow)
+int    declineMin = input.int(15, "Flush Lookback Window (Minutes)", minval = 1, maxval = 120, group = grpFlow, tooltip = "Time-based so it behaves identically across 15s, 30s, and 1m charts.")
+
+string tzStr      = input.string("America/New_York", "Session Timezone", group = grpFlow)
+int    muteOpen   = input.int(15, "Mute First X Minutes After 09:30", minval = 0, maxval = 120, group = grpFlow, tooltip = "Pure display/alert mask. Never alters signal detection, debounce, or cascade state after the mute ends.")
+int    muteClose  = input.int(15, "Mute Last X Minutes Before 16:00", minval = 0, maxval = 120, group = grpFlow)
+
+int    debounceB  = input.int(0, "Same-Wave Debounce (Chart Bars)", minval = 0, maxval = 20, group = grpFlow, tooltip = "0 = raw honest bars (zero suppression). Set to 1-2 to collapse multi-bar clusters; evaluated pre-mask so mute changes never shift signals.")
+int    cascWinMin = input.int(10, "Cascade Memory Window (Minutes)", minval = 2, maxval = 60, group = grpFlow, tooltip = "Pulse #1 in this window prints CLIMAX. Pulse #2+ inside this window flips to a Crimson CASCADE warning.")
+
+// ==========================================
+// 5. RIGHT-SIDE TRIGGER ("CROSS THE SPREAD")
+// ==========================================
+string grpTrig    = "5. Right-Side Trigger (Horizontal Bar + Candle Color)"
+bool   enTrigger  = input.bool(true, "Enable Right-Side Trigger Bar", group = grpTrig)
+string trigAnchor = input.string("VIBE Bar High", "Horizontal Bar Level", options = ["VIBE Bar High", "2-Bar High (VIBE + Prev)", "VIBE Body Top"], group = grpTrig)
+int    trigBufTk  = input.int(0, "Trigger Buffer (Ticks Above Level)", minval = 0, maxval = 40, group = grpTrig, tooltip = "0 = exact VIBE bar high. Add 1-4 ticks if you want clean separation before crossing the spread.")
+string breakMode  = input.string("Close Above Line (Live Price)", "Spread-Cross Condition", options = ["Close Above Line (Live Price)", "Intrabar High Break (Touch)"], group = grpTrig, tooltip = "Close Above Line lights the candle in real time as live price crosses the bar and only locks permanently on history if the bar closes above.")
+int    maxWaitB   = input.int(10, "Max Wait Window (Chart Bars)", minval = 1, maxval = 60, group = grpTrig, tooltip = "10 bars = 5 minutes on a 30s chart.")
+string invMode    = input.string("Close Below VIBE Low", "Invalidation Rule", options = ["Close Below VIBE Low", "Wick Below VIBE Low", "None (Expiry Only)"], group = grpTrig)
+bool   abortCasc  = input.bool(true, "Abort Armed Trigger on Cascade (Pulse #2+)", group = grpTrig)
+bool   showInvLn  = input.bool(false, "Also Draw Subtle VIBE Low Invalidation Line", group = grpTrig)
+int    trigWidth  = input.int(2, "Horizontal Bar Width", minval = 1, maxval = 4, group = grpTrig)
+int    maxHistLn  = input.int(60, "Max Historical Trigger Bars", minval = 5, maxval = 200, group = grpTrig)
+
+bool   colCrossOn = input.bool(true, "Color Cross-the-Spread Trigger Candle", group = grpTrig)
+bool   colClmxOn  = input.bool(false, "Also Color VIBE Climax Candle", group = grpTrig)
+bool   colArmOn   = input.bool(false, "Also Tint Waiting Candles While Armed", group = grpTrig)
+
+color  colTrigLn  = input.color(#ffab00, "Armed Horizontal Bar Color", group = grpTrig)
+color  colCross   = input.color(#00e5ff, "Cross-the-Spread Candle & Confirmed Bar", group = grpTrig)
+color  colFailLn  = input.color(color.new(#ff1744, 55), "Invalidated / Aborted Bar Color", group = grpTrig)
+color  colExpLn   = input.color(color.new(#78909c, 60), "Expired Bar Color", group = grpTrig)
+color  colArmBar  = input.color(color.new(#ffd54f, 45), "Armed Waiting Candle Tint", group = grpTrig)
+
+// ==========================================
+// 6. VISUALS, HUD & WEBHOOK ALERTS
+// ==========================================
+string grpVis     = "6. Visuals, HUD & Alerts"
+color  colClimax  = input.color(#ff9100, "Climax Diamond Color (Pulse #1)", group = grpVis)
+color  colSweep   = input.color(#ffd54f, "Heavy Curve Sweep Color (3+/8)", group = grpVis)
+color  colCascade = input.color(#ff1744, "Cascade Warning Color (Pulse #2+)", group = grpVis)
+
+bool   showHud    = input.bool(true, "Show VIBE HUD", group = grpVis)
+bool   sleekMode  = input.bool(true, "Sleek Mode (Compact 2x2 Pill)", group = grpVis, tooltip = "ON = Minimal 2x2 status pill. OFF = Full 8-maturity live curve breakdown table.")
+string hudPosStr  = input.string("Bottom Center", "HUD Position", options = ["Top Left", "Top Center", "Top Right", "Middle Left", "Middle Right", "Bottom Left", "Bottom Center", "Bottom Right"], group = grpVis)
+string hudSizeStr = input.string("Small", "HUD Text Size", options = ["Tiny", "Small", "Normal", "Large"], group = grpVis)
+
+bool   enAlerts   = input.bool(true, "Enable Discord Webhook JSON Alerts", group = grpVis)
+bool   alertCasc  = input.bool(true, "Alert on Cascade Warnings (Pulse #2+)", group = grpVis)
+bool   alertCross = input.bool(true, "Alert on Right-Side Cross-the-Spread Confirm", group = grpVis)
+
+// ==========================================
+// 7. CBOE VIX FUTURES AUTO-ROLL ENGINE
+// ==========================================
+f_vxMonthCode(int m) =>
+    switch m
+        1  => "F"
+        2  => "G"
+        3  => "H"
+        4  => "J"
+        5  => "K"
+        6  => "M"
+        7  => "N"
+        8  => "Q"
+        9  => "U"
+        10 => "V"
+        11 => "X"
+        => "Z"
+
+// CBOE VX expires on the Wednesday 30 days prior to the 3rd Friday of the following month
+f_getVxSymbol(int refTime, int offsetMonths) =>
+    int y       = year(refTime, "America/New_York")
+    int m       = month(refTime, "America/New_York")
+    int nextY   = m == 12 ? y + 1 : y
+    int nextM   = m == 12 ? 1 : m + 1
+    int tFirst  = timestamp("UTC", nextY, nextM, 1, 0, 0)
+    int dow1    = dayofweek(tFirst, "UTC")
+    int toFri   = (dayofweek.friday - dow1 + 7) % 7
+    int fri3Day = 1 + toFri + 14
+    int tFri3   = timestamp("UTC", nextY, nextM, fri3Day, 13, 0)
+    int tExp    = tFri3 - 2592000000
+    int bump    = refTime >= tExp ? 1 : 0
+    int totM    = (y * 12) + (m - 1) + bump + offsetMonths
+    int outY    = int(math.floor(totM / 12))
+    int outM    = (totM % 12) + 1
+    "CBOE:VX" + f_vxMonthCode(outM) + str.tostring(outY)
+
+int    chartSec = timeframe.in_seconds(timeframe.period)
+int    reqSec   = dataTfIn == "" ? chartSec : timeframe.in_seconds(dataTfIn)
+string effTf    = (dataTfIn == "" or (not na(chartSec) and not na(reqSec) and reqSec < chartSec)) ? timeframe.period : dataTfIn
+
+bool   useDyn   = symMode == "Auto-Roll (Dynamic Intraday)" and timeframe.isintraday and not na(chartSec) and chartSec <= 3600
+int    rollRef  = useDyn ? time : last_bar_time
+
+string sVx1 = symMode == "Manual Override" ? manVx1 : f_getVxSymbol(rollRef, 0)
+string sVx2 = symMode == "Manual Override" ? manVx2 : f_getVxSymbol(rollRef, 1)
+string sVx3 = symMode == "Manual Override" ? manVx3 : f_getVxSymbol(rollRef, 2)
+string sVx4 = symMode == "Manual Override" ? manVx4 : f_getVxSymbol(rollRef, 3)
+string sVx5 = symMode == "Manual Override" ? manVx5 : f_getVxSymbol(rollRef, 4)
+string sVx6 = symMode == "Manual Override" ? manVx6 : f_getVxSymbol(rollRef, 5)
+string sVx7 = symMode == "Manual Override" ? manVx7 : f_getVxSymbol(rollRef, 6)
+string sVx8 = symMode == "Manual Override" ? manVx8 : f_getVxSymbol(rollRef, 7)
+
+// ==========================================
+// 8. ZERO-GHOST REMOTE EVALUATION FUNCTIONS
+// ==========================================
+f_vxEval(int avgLen, float mult, float minFloor, string tMode, string dMode) =>
+    float v       = nz(volume, 0.0)
+    float cumAvg  = ta.cum(v) / (bar_index + 1)
+    float smaRaw  = ta.sma(v, avgLen)
+    float baseAvg = nz(smaRaw, cumAvg)
+    float avgP    = nz(baseAvg[1], baseAvg)
+    float rvol    = avgP > 0 ? v / avgP : 0.0
+    float prevH   = high[1]
+
+    bool volOk = switch tMode
+        "Static Floors Only"     => v >= minFloor
+        "Adaptive Multiple Only" => avgP > 0 and rvol >= mult
+        => (v >= minFloor) and (avgP > 0 and rvol >= mult)
+
+    bool dirOk = switch dMode
+        "Any Volume Spike"           => true
+        "Strict VX Green Close Only" => close > open
+        => (close >= open) or (not na(prevH) and high > prevH)
+
+    float hit = (volOk and dirOk) ? 1.0 : 0.0
+    [v, rvol, hit]
+
+f_spotEval(int avgLen, float mult, float minFloor, string tMode) =>
+    float v       = nz(volume, 0.0)
+    float cumAvg  = ta.cum(v) / (bar_index + 1)
+    float smaRaw  = ta.sma(v, avgLen)
+    float baseAvg = nz(smaRaw, cumAvg)
+    float avgP    = nz(baseAvg[1], baseAvg)
+    float rvol    = avgP > 0 ? v / avgP : 0.0
+
+    bool volOk = switch tMode
+        "Static Floors Only"     => v >= minFloor
+        "Adaptive Multiple Only" => avgP > 0 and rvol >= mult
+        => (v >= minFloor) and (avgP > 0 and rvol >= mult)
+
+    [v, rvol, volOk ? 1.0 : 0.0]
+
+// barmerge.gaps_on guarantees empty remote bars return na (zero stale volume carry-forward)
+[v1Vol, v1Rv, v1HitF] = request.security(sVx1, effTf, f_vxEval(vxAvgLen, vxRvolMult, flrVx1, threshMode, vxDirMode), gaps = barmerge.gaps_on, lookahead = barmerge.lookahead_off, ignore_invalid_symbol = true)
+[v2Vol, v2Rv, v2HitF] = request.security(sVx2, effTf, f_vxEval(vxAvgLen, vxRvolMult, flrVx2, threshMode, vxDirMode), gaps = barmerge.gaps_on, lookahead = barmerge.lookahead_off, ignore_invalid_symbol = true)
+[v3Vol, v3Rv, v3HitF] = request.security(sVx3, effTf, f_vxEval(vxAvgLen, vxRvolMult, flrVx3, threshMode, vxDirMode), gaps = barmerge.gaps_on, lookahead = barmerge.lookahead_off, ignore_invalid_symbol = true)
+[v4Vol, v4Rv, v4HitF] = request.security(sVx4, effTf, f_vxEval(vxAvgLen, vxRvolMult, flrVx4, threshMode, vxDirMode), gaps = barmerge.gaps_on, lookahead = barmerge.lookahead_off, ignore_invalid_symbol = true)
+[v5Vol, v5Rv, v5HitF] = request.security(sVx5, effTf, f_vxEval(vxAvgLen, vxRvolMult, flrVx5, threshMode, vxDirMode), gaps = barmerge.gaps_on, lookahead = barmerge.lookahead_off, ignore_invalid_symbol = true)
+[v6Vol, v6Rv, v6HitF] = request.security(sVx6, effTf, f_vxEval(vxAvgLen, vxRvolMult, flrVx6, threshMode, vxDirMode), gaps = barmerge.gaps_on, lookahead = barmerge.lookahead_off, ignore_invalid_symbol = true)
+[v7Vol, v7Rv, v7HitF] = request.security(sVx7, effTf, f_vxEval(vxAvgLen, vxRvolMult, flrVx7, threshMode, vxDirMode), gaps = barmerge.gaps_on, lookahead = barmerge.lookahead_off, ignore_invalid_symbol = true)
+[v8Vol, v8Rv, v8HitF] = request.security(sVx8, effTf, f_vxEval(vxAvgLen, vxRvolMult, flrVx8, threshMode, vxDirMode), gaps = barmerge.gaps_on, lookahead = barmerge.lookahead_off, ignore_invalid_symbol = true)
+
+[spyVol,  spyRv,  spyHitF]  = request.security(symSpy,  effTf, f_spotEval(vxAvgLen, spotMult, flrSpy,  threshMode), gaps = barmerge.gaps_on, lookahead = barmerge.lookahead_off, ignore_invalid_symbol = true)
+[qqqVol,  qqqRv,  qqqHitF]  = request.security(symQqq,  effTf, f_spotEval(vxAvgLen, spotMult, flrQqq,  threshMode), gaps = barmerge.gaps_on, lookahead = barmerge.lookahead_off, ignore_invalid_symbol = true)
+[uvxyVol, uvxyRv, uvxyHitF] = request.security(symUvxy, effTf, f_spotEval(vxAvgLen, spotMult, flrUvxy, threshMode), gaps = barmerge.gaps_on, lookahead = barmerge.lookahead_off, ignore_invalid_symbol = true)
+
+// ==========================================
+// 9. CORE SIGNAL EVALUATION (MUTE-INDEPENDENT)
+// ==========================================
+bool h1 = not na(v1HitF) and v1HitF > 0.5
+bool h2 = not na(v2HitF) and v2HitF > 0.5
+bool h3 = not na(v3HitF) and v3HitF > 0.5
+bool h4 = not na(v4HitF) and v4HitF > 0.5
+bool h5 = not na(v5HitF) and v5HitF > 0.5
+bool h6 = not na(v6HitF) and v6HitF > 0.5
+bool h7 = not na(v7HitF) and v7HitF > 0.5
+bool h8 = not na(v8HitF) and v8HitF > 0.5
+
+int frontHits   = (h1 ? 1 : 0) + (h2 ? 1 : 0)
+int backHits    = (h3 ? 1 : 0) + (h4 ? 1 : 0) + (h5 ? 1 : 0) + (h6 ? 1 : 0) + (h7 ? 1 : 0) + (h8 ? 1 : 0)
+int totalVxHits = frontHits + backHits
+bool vxOk       = totalVxHits >= minVxAgree and (not reqFrontVx or frontHits >= 1)
+
+bool spyHit  = not na(spyHitF)  and spyHitF  > 0.5
+bool qqqHit  = not na(qqqHitF)  and qqqHitF  > 0.5
+bool uvxyHit = not na(uvxyHitF) and uvxyHitF > 0.5
+
+int enabledSpots = (useSpy ? 1 : 0) + (useQqq ? 1 : 0) + (useUvxy ? 1 : 0)
+int passedSpots  = (useSpy and spyHit ? 1 : 0) + (useQqq and qqqHit ? 1 : 0) + (useUvxy and uvxyHit ? 1 : 0)
+
+bool spotOk = switch spotMode
+    "Off (Pure VX Curve)" => true
+    "Any 2 of 3 Enabled"  => enabledSpots == 0 ? true : passedSpots >= math.min(2, enabledSpots)
+    => enabledSpots == 0 ? true : passedSpots == enabledSpots
+
+// Unconditional series refs (Pine v6 safe)
+int   declineBars = math.max(2, math.min(500, not na(chartSec) and chartSec > 0 ? int(math.round((declineMin * 60.0) / chartSec)) : 30))
+float recentHi    = ta.highest(high, declineBars)
+float prevBarHigh = high[1]
+bool  isNewDay    = timeframe.change("D")
+
+float curDecline  = recentHi > 0 ? ((recentHi - close) / recentHi) * 100.0 : 0.0
+bool  declineOk   = not enDecline or curDecline >= declinePct
+
+// Fixed exchange RTH for state machine; user mute window applied ONLY at output
+int  nyH       = hour(time, tzStr)
+int  nyM       = minute(time, tzStr)
+int  nowMins   = nyH * 60 + nyM
+bool isCoreRth = nowMins >= (9 * 60 + 30) and nowMins < (16 * 60)
+
+int  startMins = (9 * 60 + 30) + muteOpen
+int  endMins   = (16 * 60) - muteClose
+bool inSession = nowMins >= startMins and nowMins < endMins
+
+bool coreTrigger = vxOk and spotOk and declineOk and isCoreRth
+
+// ==========================================
+// 10. CLIMAX VS. CASCADE STATE MACHINE (100% MUTE-INVARIANT)
+// ==========================================
+var array<int> burstTimes  = array.new<int>()
+var int        lastWaveBar = -999999
+int            cascWinMs   = cascWinMin * 60000
+
+if isNewDay
+    array.clear(burstTimes)
+    lastWaveBar := -999999
+
+bool firePulse    = false
+bool isCascade    = false
+bool isHeavySweep = false
+int  pulseNum     = 0
+
+if barstate.isconfirmed
+    while array.size(burstTimes) > 0 and (time - array.get(burstTimes, 0)) > cascWinMs
+        array.shift(burstTimes)
+
+    bool debounceOk = debounceB == 0 or (bar_index - lastWaveBar) > debounceB
+    if coreTrigger and debounceOk
+        array.push(burstTimes, time)
+        lastWaveBar  := bar_index
+        firePulse    := true
+        pulseNum     := array.size(burstTimes)
+        isCascade    := pulseNum >= 2
+        isHeavySweep := totalVxHits >= heavySweep
+
+int  activeBursts = array.size(burstTimes)
+bool visiblePulse = firePulse and inSession
+
+// ==========================================
+// 11. RIGHT-SIDE TRIGGER ("CROSS THE SPREAD") STATE MACHINE
+// ==========================================
+var bool        isArmed       = false
+var float       trigPrice     = na
+var float       invPrice      = na
+var int         armBar        = na
+var line        activeTrigLn  = na
+var line        activeInvLn   = na
+var array<line> histTrigLines = array.new<line>()
+var array<line> histInvLines  = array.new<line>()
+
+if isNewDay and isArmed
+    if not na(activeTrigLn)
+        line.set_color(activeTrigLn, colExpLn)
+        line.set_style(activeTrigLn, line.style_dotted)
+    if not na(activeInvLn)
+        line.set_color(activeInvLn, colExpLn)
+    isArmed      := false
+    activeTrigLn := na
+    activeInvLn  := na
+
+bool liveCross      = false
+bool crossConfirmed = false
+bool waitingBar     = false
+
+// Step A: Evaluate any currently armed trigger from an earlier VIBE Climax bar
+if enTrigger and isArmed and not na(armBar) and bar_index > armBar
+    bool cascAbort   = abortCasc and firePulse and isCascade
+    bool lowBroken   = switch invMode
+        "Wick Below VIBE Low"  => low < invPrice
+        "Close Below VIBE Low" => close < invPrice
+        => false
+    bool rawBreak    = breakMode == "Intrabar High Break (Touch)" ? high > trigPrice : close > trigPrice
+    bool newArmEvent = visiblePulse and not isCascade
+    bool isExpired   = (bar_index - armBar) >= maxWaitB
+
+    if rawBreak and not cascAbort and not lowBroken
+        liveCross := true
+        if not na(activeTrigLn)
+            line.set_x2(activeTrigLn, bar_index)
+            line.set_color(activeTrigLn, colCross)
+            line.set_style(activeTrigLn, line.style_solid)
+        if not na(activeInvLn)
+            line.set_x2(activeInvLn, bar_index)
+        if barstate.isconfirmed
+            crossConfirmed := true
+            isArmed        := false
+            activeTrigLn   := na
+            activeInvLn    := na
+    else if cascAbort or lowBroken or newArmEvent
+        if not na(activeTrigLn)
+            line.set_x2(activeTrigLn, bar_index)
+            line.set_color(activeTrigLn, colFailLn)
+            line.set_style(activeTrigLn, line.style_dotted)
+        if not na(activeInvLn)
+            line.set_x2(activeInvLn, bar_index)
+            line.set_color(activeInvLn, colFailLn)
+        if barstate.isconfirmed
+            isArmed      := false
+            activeTrigLn := na
+            activeInvLn  := na
+    else if isExpired
+        if not na(activeTrigLn)
+            line.set_x2(activeTrigLn, bar_index)
+            line.set_color(activeTrigLn, colExpLn)
+            line.set_style(activeTrigLn, line.style_dotted)
+        if not na(activeInvLn)
+            line.set_x2(activeInvLn, bar_index)
+            line.set_color(activeInvLn, colExpLn)
+        if barstate.isconfirmed
+            isArmed      := false
+            activeTrigLn := na
+            activeInvLn  := na
+    else
+        waitingBar := true
+        if not na(activeTrigLn)
+            line.set_x2(activeTrigLn, bar_index + 1)
+            line.set_color(activeTrigLn, colTrigLn)
+            line.set_style(activeTrigLn, line.style_dashed)
+        if not na(activeInvLn)
+            line.set_x2(activeInvLn, bar_index + 1)
+
+// Step B: Arm a fresh Horizontal Trigger Bar on a confirmed visible VIBE Climax (Pulse #1)
+if enTrigger and visiblePulse and not isCascade and barstate.isconfirmed
+    float baseTrig = switch trigAnchor
+        "2-Bar High (VIBE + Prev)" => not na(prevBarHigh) ? math.max(high, prevBarHigh) : high
+        "VIBE Body Top"            => math.max(open, close)
+        => high
+
+    trigPrice    := baseTrig + (trigBufTk * syminfo.mintick)
+    invPrice     := low
+    armBar       := bar_index
+    isArmed      := true
+
+    activeTrigLn := line.new(
+         x1 = bar_index, y1 = trigPrice,
+         x2 = bar_index + 1, y2 = trigPrice,
+         xloc = xloc.bar_index,
+         color = colTrigLn,
+         style = line.style_dashed,
+         width = trigWidth)
+    array.push(histTrigLines, activeTrigLn)
+    while array.size(histTrigLines) > maxHistLn
+        line.delete(array.shift(histTrigLines))
+
+    if showInvLn
+        activeInvLn := line.new(
+             x1 = bar_index, y1 = invPrice,
+             x2 = bar_index + 1, y2 = invPrice,
+             xloc = xloc.bar_index,
+             color = color.new(#ff5252, 55),
+             style = line.style_dotted,
+             width = 1)
+        array.push(histInvLines, activeInvLn)
+        while array.size(histInvLines) > maxHistLn
+            line.delete(array.shift(histInvLines))
+    else
+        activeInvLn := na
+
+// ==========================================
+// 12. VISUAL OUTPUT (PLOTSHAPES + SPREAD-CROSS CANDLE COLOR)
+// ==========================================
+bool plotClimaxStd  = visiblePulse and not isCascade and not isHeavySweep
+bool plotClimaxTier = visiblePulse and not isCascade and isHeavySweep
+bool plotCascade    = visiblePulse and isCascade
+
+plotshape(
+     series   = plotClimaxStd,
+     title    = "VIBE Climax (Pulse #1)",
+     style    = shape.diamond,
+     location = location.belowbar,
+     color    = colClimax,
+     size     = size.small)
+
+plotshape(
+     series   = plotClimaxTier,
+     title    = "VIBE Heavy Curve Sweep Climax (3+/8)",
+     style    = shape.diamond,
+     location = location.belowbar,
+     color    = colSweep,
+     size     = size.normal)
+
+plotshape(
+     series   = plotCascade,
+     title    = "VIBE Downside Cascade Warning (Pulse #2+)",
+     style    = shape.xcross,
+     location = location.belowbar,
+     color    = colCascade,
+     size     = size.small)
+
+color candleCol = (enTrigger and colCrossOn and liveCross) ? colCross
+     : (colClmxOn and visiblePulse and not isCascade) ? (isHeavySweep ? colSweep : colClimax)
+     : (enTrigger and colArmOn and waitingBar) ? colArmBar
+     : na
+
+barcolor(candleCol, title = "VIBE Cross-the-Spread Candle Color")
+
+// ==========================================
+// 13. DISCORD WEBHOOK JSON ALERTS (BAR CLOSE)
+// ==========================================
+f_appendHit(string acc, string tag, bool hit, float rv) =>
+    hit ? (acc + (str.length(acc) > 0 ? " " : "") + tag + "(" + str.tostring(rv, "#.1") + "x)") : acc
+
+string tsUtc = str.format_time(time_close, "yyyy-MM-dd'T'HH:mm:ss'Z'", "UTC")
+
+if enAlerts and visiblePulse and (not isCascade or alertCasc)
+    string hitList = ""
+    hitList := f_appendHit(hitList, "VX1", h1, nz(v1Rv))
+    hitList := f_appendHit(hitList, "VX2", h2, nz(v2Rv))
+    hitList := f_appendHit(hitList, "VX3", h3, nz(v3Rv))
+    hitList := f_appendHit(hitList, "VX4", h4, nz(v4Rv))
+    hitList := f_appendHit(hitList, "VX5", h5, nz(v5Rv))
+    hitList := f_appendHit(hitList, "VX6", h6, nz(v6Rv))
+    hitList := f_appendHit(hitList, "VX7", h7, nz(v7Rv))
+    hitList := f_appendHit(hitList, "VX8", h8, nz(v8Rv))
+
+    string eTitle = isCascade
+         ? "VIBE CASCADE WARNING (PULSE #" + str.tostring(pulseNum) + ")"
+         : (isHeavySweep ? "VIBE CURVE SWEEP CLIMAX (A+)" : "VIBE VOL CLIMAX (PULSE #1)")
+    int    eColor = isCascade ? 16717636 : (isHeavySweep ? 16766287 : 16748800)
+    string eDesc  = "**" + syminfo.ticker + " (" + timeframe.period + ")** @ **" + str.tostring(close, format.mintick) + "**"
+    string decStr = str.tostring(curDecline, "#.##") + "%"
+    string spStr  = "SPY:" + (spyHit ? "OK" : "-") + " QQQ:" + (qqqHit ? "OK" : "-") + " UVXY:" + (uvxyHit ? "OK" : "-")
+    string trigField = (enTrigger and not isCascade and not na(trigPrice)) ? str.tostring(trigPrice, format.mintick) : "N/A"
+
+    string payload = '{"embeds":[{"title":"' + eTitle + '","description":"' + eDesc + '","color":' + str.tostring(eColor) + ',"fields":[{"name":"VX Curve","value":"' + str.tostring(totalVxHits) + '/8 | ' + hitList + '","inline":false},{"name":"Pulse State","value":"' + (isCascade ? "CASCADE (#" + str.tostring(pulseNum) + " in " + str.tostring(cascWinMin) + "m)" : "ISOLATED CLIMAX (#1)") + '","inline":true},{"name":"Right-Side Trigger","value":"' + trigField + '","inline":true},{"name":"Flush / Spot","value":"-' + decStr + ' | ' + spStr + '","inline":true}],"footer":{"text":"NXS VIBE v6"},"timestamp":"' + tsUtc + '"}]}'
+    alert(payload, alert.freq_once_per_bar_close)
+
+if enAlerts and alertCross and crossConfirmed
+    string cDesc  = "**" + syminfo.ticker + " (" + timeframe.period + ")** reclaimed **" + str.tostring(trigPrice, format.mintick) + "** (Close: **" + str.tostring(close, format.mintick) + "**)"
+    string cFloor = str.tostring(invPrice, format.mintick)
+    string cPayload = '{"embeds":[{"title":"VIBE RIGHT-SIDE TRIGGER (CROSS THE SPREAD)","description":"' + cDesc + '","color":58879,"fields":[{"name":"Trigger Reclaimed","value":"' + str.tostring(trigPrice, format.mintick) + '","inline":true},{"name":"VIBE Sweep Low","value":"' + cFloor + '","inline":true}],"footer":{"text":"NXS VIBE v6"},"timestamp":"' + tsUtc + '"}]}'
+    alert(cPayload, alert.freq_once_per_bar_close)
+
+// ==========================================
+// 14. SLEEK / FULL CURVE HUD
+// ==========================================
+f_shortSym(string fullSym) =>
+    int p = str.pos(fullSym, ":")
+    na(p) ? fullSym : str.substring(fullSym, p + 1)
+
+hudPos = switch hudPosStr
+    "Top Left"      => position.top_left
+    "Top Center"    => position.top_center
+    "Top Right"     => position.top_right
+    "Middle Left"   => position.middle_left
+    "Middle Right"  => position.middle_right
+    "Bottom Left"   => position.bottom_left
+    "Bottom Center" => position.bottom_center
+    => position.bottom_right
+
+hudSz = switch hudSizeStr
+    "Tiny"   => size.tiny
+    "Normal" => size.normal
+    "Large"  => size.large
+    => size.small
+
+int hudCols = sleekMode ? 2 : 4
+int hudRows = sleekMode ? 2 : 12
+var table hud = showHud ? table.new(hudPos, hudCols, hudRows, bgcolor = color.new(#131722, 20), border_width = 1, border_color = color.new(color.gray, 60)) : na
+
+if barstate.isfirst and showHud and not sleekMode
+    table.merge_cells(hud, 0, 0, 3, 0)
+    table.merge_cells(hud, 0, 10, 3, 10)
+    table.merge_cells(hud, 0, 11, 3, 11)
+
+f_fillVxRow(table t, int row, string slot, string sym, float vol, float rv, bool hit, string sz) =>
+    string vTxt  = na(vol) ? "0" : str.tostring(int(math.round(vol)))
+    string rvTxt = na(rv)  ? "---" : str.tostring(rv, "#.1") + "x"
+    color  rCol  = hit ? #ffd54f : na(vol) ? color.new(color.gray, 35) : color.white
+    color  rBg   = hit ? color.new(#ff9100, 72) : color.new(#131722, 20)
+    table.cell(t, 0, row, slot, text_color = color.silver, bgcolor = rBg, text_size = sz, text_halign = text.align_left)
+    table.cell(t, 1, row, f_shortSym(sym), text_color = color.silver, bgcolor = rBg, text_size = sz, text_halign = text.align_left)
+    table.cell(t, 2, row, vTxt, text_color = rCol, bgcolor = rBg, text_size = sz, text_halign = text.align_right)
+    table.cell(t, 3, row, rvTxt, text_color = rCol, bgcolor = rBg, text_size = sz, text_halign = text.align_right)
+
+if barstate.islast and showHud
+    string stateTxt = not inSession ? "MUTED"
+         : liveCross ? "CROSS NOW"
+         : activeBursts >= 2 ? "CASCADE (" + str.tostring(activeBursts) + ")"
+         : isArmed ? "ARMED"
+         : activeBursts == 1 ? "CLIMAX (1)"
+         : "READY"
+
+    color stateCol = not inSession ? color.gray
+         : liveCross ? colCross
+         : activeBursts >= 2 ? #ff5252
+         : isArmed or activeBursts == 1 ? #ffd54f
+         : #69f0ae
+
+    color pillBg = liveCross ? color.new(#00e5ff, 72)
+         : activeBursts >= 2 ? color.new(#d50000, 68)
+         : isArmed or activeBursts == 1 ? color.new(#ff9100, 74)
+         : color.new(#131722, 25)
+
+    if sleekMode
+        table.cell(hud, 0, 0, "VIBE", text_color = color.silver, bgcolor = pillBg, text_size = hudSz, text_halign = text.align_left)
+        table.cell(hud, 1, 0, stateTxt, text_color = stateCol, bgcolor = pillBg, text_size = hudSz, text_halign = text.align_right)
+
+        string row2Lbl = (enTrigger and (isArmed or liveCross)) ? "TRIG" : "VX"
+        string row2Val = (enTrigger and (isArmed or liveCross) and not na(trigPrice))
+             ? "> " + str.tostring(trigPrice, format.mintick)
+             : (str.tostring(totalVxHits) + "/8 | -" + str.tostring(curDecline, "#.##") + "%")
+        color  row2Col = (enTrigger and liveCross) ? colCross
+             : (enTrigger and isArmed) ? #ffd54f
+             : totalVxHits >= minVxAgree ? #ffd54f : color.white
+
+        table.cell(hud, 0, 1, row2Lbl, text_color = color.silver, bgcolor = pillBg, text_size = hudSz, text_halign = text.align_left)
+        table.cell(hud, 1, 1, row2Val, text_color = row2Col, bgcolor = pillBg, text_size = hudSz, text_halign = text.align_right)
+    else
+        color hdrBg = not inSession ? color.new(#37474f, 20)
+             : liveCross ? color.new(#00b8d4, 15)
+             : activeBursts >= 2 ? color.new(#d50000, 15)
+             : isArmed or activeBursts == 1 ? color.new(#ff9100, 20)
+             : color.new(#1e293b, 15)
+
+        table.cell(hud, 0, 0, "NXS VIBE v6 // " + stateTxt, text_color = (isArmed or activeBursts == 1 or liveCross) ? color.black : color.white, bgcolor = hdrBg, text_size = hudSz, text_halign = text.align_center)
+
+        table.cell(hud, 0, 1, "SLOT", text_color = color.silver, bgcolor = color.new(#1e222d, 10), text_size = hudSz, text_halign = text.align_left)
+        table.cell(hud, 1, 1, "CONTRACT", text_color = color.silver, bgcolor = color.new(#1e222d, 10), text_size = hudSz, text_halign = text.align_left)
+        table.cell(hud, 2, 1, "VOL", text_color = color.silver, bgcolor = color.new(#1e222d, 10), text_size = hudSz, text_halign = text.align_right)
+        table.cell(hud, 3, 1, "RVOL", text_color = color.silver, bgcolor = color.new(#1e222d, 10), text_size = hudSz, text_halign = text.align_right)
+
+        f_fillVxRow(hud, 2, "VX1", sVx1, v1Vol, v1Rv, h1, hudSz)
+        f_fillVxRow(hud, 3, "VX2", sVx2, v2Vol, v2Rv, h2, hudSz)
+        f_fillVxRow(hud, 4, "VX3", sVx3, v3Vol, v3Rv, h3, hudSz)
+        f_fillVxRow(hud, 5, "VX4", sVx4, v4Vol, v4Rv, h4, hudSz)
+        f_fillVxRow(hud, 6, "VX5", sVx5, v5Vol, v5Rv, h5, hudSz)
+        f_fillVxRow(hud, 7, "VX6", sVx6, v6Vol, v6Rv, h6, hudSz)
+        f_fillVxRow(hud, 8, "VX7", sVx7, v7Vol, v7Rv, h7, hudSz)
+        f_fillVxRow(hud, 9, "VX8", sVx8, v8Vol, v8Rv, h8, hudSz)
+
+        string spotLine = (enTrigger and (isArmed or liveCross) and not na(trigPrice))
+             ? ("TRIG > " + str.tostring(trigPrice, format.mintick) + "  |  INV < " + str.tostring(invPrice, format.mintick))
+             : ("SPOT (" + str.tostring(passedSpots) + "/" + str.tostring(enabledSpots) + ")  SPY:" + (spyHit ? "OK" : "-") + "  QQQ:" + (qqqHit ? "OK" : "-") + "  UVXY:" + (uvxyHit ? "OK" : "-"))
+        table.cell(hud, 0, 10, spotLine, text_color = liveCross ? colCross : isArmed ? #ffd54f : spotOk ? #69f0ae : color.silver, bgcolor = color.new(#1e222d, 20), text_size = hudSz, text_halign = text.align_center)
+
+        string footLine = "VX " + str.tostring(totalVxHits) + "/8  |  FLUSH -" + str.tostring(curDecline, "#.##") + "%  |  TF " + effTf
+        table.cell(hud, 0, 11, footLine, text_color = color.white, bgcolor = color.new(#131722, 10), text_size = hudSz, text_halign = text.align_center)
